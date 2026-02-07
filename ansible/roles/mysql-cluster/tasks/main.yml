@@ -1,0 +1,243 @@
+---
+# ========== STEP 1: CREATE SWAP ==========
+- name: Check if swap exists
+  command: swapon --show
+  register: swap_check
+  changed_when: false
+  become: yes
+
+- name: Create swap file
+  command: fallocate -l {{ mysql_swap_size }} /swapfile
+  become: yes
+  when: swap_check.stdout == ""
+
+- name: Set swap file permissions
+  file:
+    path: /swapfile
+    mode: '0600'
+  become: yes
+  when: swap_check.stdout == ""
+
+- name: Make swap
+  command: mkswap /swapfile
+  become: yes
+  when: swap_check.stdout == ""
+
+- name: Enable swap
+  command: swapon /swapfile
+  become: yes
+  when: swap_check.stdout == ""
+
+- name: Add swap to fstab
+  lineinfile:
+    path: /etc/fstab
+    line: '/swapfile none swap sw 0 0'
+    state: present
+  become: yes
+
+- name: Set swappiness
+  sysctl:
+    name: vm.swappiness
+    value: '60'
+    state: present
+  become: yes
+
+# ========== STEP 2: INSTALL MYSQL ==========
+- name: Install prerequisites
+  apt:
+    name:
+      - gnupg
+      - curl
+      - wget
+      - debconf-utils
+      - locales
+    state: present
+    update_cache: yes
+  become: yes
+
+- name: Generate locale
+  shell: locale-gen en_US.UTF-8
+  become: yes
+  changed_when: false
+
+- name: Remove bad MySQL repo if present
+  file:
+    path: "{{ item }}"
+    state: absent
+  become: yes
+  loop:
+    - /etc/apt/sources.list.d/mysql-tools.list
+    - /usr/share/keyrings/mysql-archive-keyring.gpg
+
+- name: Install MySQL Server
+  apt:
+    name:
+      - mysql-server
+      - mysql-client
+    state: present
+    update_cache: yes
+  become: yes
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+
+# ========== STEP 3: CONFIGURE MYSQL FOR GROUP REPLICATION ==========
+- name: Deploy MySQL Group Replication config
+  template:
+    src: my.cnf.j2
+    dest: /etc/mysql/mysql.conf.d/innodb-cluster.cnf
+    owner: root
+    group: root
+    mode: '0644'
+  become: yes
+  notify: restart mysql
+
+- name: Ensure MySQL is started and enabled
+  systemd:
+    name: mysql
+    state: started
+    enabled: yes
+  become: yes
+
+- name: Flush handlers
+  meta: flush_handlers
+
+- name: Wait for MySQL to be ready
+  shell: mysqladmin ping --silent
+  become: yes
+  register: mysql_ready
+  retries: 30
+  delay: 5
+  until: mysql_ready.rc == 0
+
+# ========== STEP 4: CREATE USERS ==========
+- name: Set root password and create replication user
+  shell: |
+    sudo mysql <<EOSQL
+    ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '{{ mysql_root_password }}';
+    CREATE USER IF NOT EXISTS '{{ mysql_cluster_admin_user }}'@'%' IDENTIFIED BY '{{ mysql_cluster_admin_password }}';
+    GRANT ALL PRIVILEGES ON *.* TO '{{ mysql_cluster_admin_user }}'@'%' WITH GRANT OPTION;
+    CREATE USER IF NOT EXISTS 'repl'@'%' IDENTIFIED BY '{{ mysql_cluster_admin_password }}';
+    GRANT REPLICATION SLAVE ON *.* TO 'repl'@'%';
+    GRANT CONNECTION_ADMIN ON *.* TO 'repl'@'%';
+    GRANT BACKUP_ADMIN ON *.* TO 'repl'@'%';
+    GRANT GROUP_REPLICATION_STREAM ON *.* TO 'repl'@'%';
+    FLUSH PRIVILEGES;
+    EOSQL
+  become: yes
+  args:
+    creates: /var/lib/mysql/.users_configured
+  register: users_created
+
+- name: Mark users as configured
+  file:
+    path: /var/lib/mysql/.users_configured
+    state: touch
+  become: yes
+  when: users_created is changed
+
+- name: Verify root login works
+  shell: mysql -u root -p'{{ mysql_root_password }}' -e "SELECT 1;"
+  become: yes
+  retries: 5
+  delay: 3
+  register: root_check
+  until: root_check.rc == 0
+
+# ========== STEP 5: CONFIGURE GROUP REPLICATION VIA SQL ==========
+- name: Get group_replication_group_seeds
+  set_fact:
+    gr_seeds: "{{ groups['mysql_cluster'] | map('extract', hostvars, 'private_ip') | map('regex_replace', '$', ':' + mysql_gr_port|string) | join(',') }}"
+
+- name: Configure Group Replication via SQL
+  shell: |
+    mysql -u root -p'{{ mysql_root_password }}' <<EOSQL
+    SET SQL_LOG_BIN=0;
+    CHANGE REPLICATION SOURCE TO SOURCE_USER='repl', SOURCE_PASSWORD='{{ mysql_cluster_admin_password }}' FOR CHANNEL 'group_replication_recovery';
+    SET SQL_LOG_BIN=1;
+    SET GLOBAL group_replication_group_name='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    SET GLOBAL group_replication_local_address='{{ private_ip }}:{{ mysql_gr_port }}';
+    SET GLOBAL group_replication_group_seeds='{{ gr_seeds }}';
+    SET GLOBAL group_replication_start_on_boot=ON;
+    EOSQL
+  become: yes
+  args:
+    creates: /var/lib/mysql/.gr_configured
+  register: gr_configured
+
+- name: Mark GR as configured
+  file:
+    path: /var/lib/mysql/.gr_configured
+    state: touch
+  become: yes
+  when: gr_configured is changed
+
+# ========== STEP 6: BOOTSTRAP GROUP ON PRIMARY ==========
+- name: Bootstrap Group Replication on primary
+  shell: |
+    mysql -u root -p'{{ mysql_root_password }}' <<EOSQL
+    SET GLOBAL group_replication_bootstrap_group=ON;
+    START GROUP_REPLICATION;
+    SET GLOBAL group_replication_bootstrap_group=OFF;
+    EOSQL
+  become: yes
+  when: inventory_hostname in groups['mysql_primary']
+  args:
+    creates: /var/lib/mysql/.gr_bootstrapped
+  register: gr_bootstrapped
+
+- name: Mark GR bootstrap done
+  file:
+    path: /var/lib/mysql/.gr_bootstrapped
+    state: touch
+  become: yes
+  when: gr_bootstrapped is changed
+
+- name: Verify primary is ONLINE
+  shell: |
+    mysql -u root -p'{{ mysql_root_password }}' -e "SELECT MEMBER_STATE FROM performance_schema.replication_group_members WHERE MEMBER_HOST='{{ private_ip }}';" -N
+  become: yes
+  register: member_state
+  retries: 30
+  delay: 5
+  until: "'ONLINE' in member_state.stdout"
+  when: inventory_hostname in groups['mysql_primary']
+
+# ========== STEP 7: JOIN SECONDARY NODES ==========
+- name: Start Group Replication on secondary
+  shell: |
+    mysql -u root -p'{{ mysql_root_password }}' -e "START GROUP_REPLICATION;"
+  become: yes
+  when: inventory_hostname in groups['mysql_secondary']
+  args:
+    creates: /var/lib/mysql/.gr_joined
+  register: gr_joined
+
+- name: Mark secondary as joined
+  file:
+    path: /var/lib/mysql/.gr_joined
+    state: touch
+  become: yes
+  when: gr_joined is changed
+
+- name: Wait for secondary to be ONLINE
+  shell: |
+    mysql -u root -p'{{ mysql_root_password }}' -e "SELECT MEMBER_STATE FROM performance_schema.replication_group_members WHERE MEMBER_HOST='{{ private_ip }}';" -N
+  become: yes
+  register: secondary_state
+  retries: 60
+  delay: 10
+  until: "'ONLINE' in secondary_state.stdout"
+  when: inventory_hostname in groups['mysql_secondary']
+
+# ========== STEP 8: VERIFY CLUSTER ==========
+- name: Show cluster status
+  shell: |
+    mysql -u root -p'{{ mysql_root_password }}' -e "SELECT MEMBER_HOST, MEMBER_PORT, MEMBER_STATE, MEMBER_ROLE FROM performance_schema.replication_group_members;"
+  become: yes
+  when: inventory_hostname in groups['mysql_primary']
+  register: cluster_status
+
+- name: Print cluster status
+  debug:
+    var: cluster_status.stdout_lines
+  when: inventory_hostname in groups['mysql_primary']

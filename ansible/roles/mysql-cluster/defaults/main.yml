@@ -1,0 +1,12 @@
+---
+mysql_root_password: "R00tP@ss2026!"
+mysql_cluster_admin_user: "clusteradmin"
+mysql_cluster_admin_password: "ClusterAdm1n2026!"
+mysql_cluster_name: "myInnoDBCluster"
+mysql_port: 3306
+mysql_xport: 33060
+mysql_gr_port: 33061
+
+# FREE TIER: Low-memory tuning for t3.micro (1 GB RAM)
+mysql_buffer_pool_size: "256M"
+mysql_swap_size: "1G"

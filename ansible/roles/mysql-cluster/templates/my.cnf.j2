@@ -1,0 +1,46 @@
+# MySQL InnoDB Cluster — t3.micro Low Memory
+# Node: {{ inventory_hostname }} | Server ID: {{ server_id }}
+
+[mysqld]
+server-id                        = {{ server_id }}
+bind-address                     = 0.0.0.0
+report-host                      = {{ private_ip }}
+port                             = {{ mysql_port }}
+mysqlx-port                      = {{ mysql_xport }}
+
+disabled_storage_engines         = "MyISAM,BLACKHOLE,FEDERATED,ARCHIVE,MEMORY"
+gtid_mode                        = ON
+enforce_gtid_consistency         = ON
+log_bin                          = mysql-bin
+binlog_format                    = ROW
+log_slave_updates                = ON
+binlog_checksum                  = NONE
+master_info_repository           = TABLE
+relay_log_info_repository        = TABLE
+transaction_write_set_extraction = XXHASH64
+
+plugin_load_add                  = group_replication.so
+group_replication_start_on_boot  = OFF
+loose-group_replication_local_address = "{{ private_ip }}:{{ mysql_gr_port }}"
+
+# LOW MEMORY TUNING (t3.micro = 1 GB RAM)
+innodb_buffer_pool_size          = {{ mysql_buffer_pool_size }}
+innodb_log_file_size             = 48M
+innodb_log_buffer_size           = 8M
+innodb_flush_log_at_trx_commit   = 1
+innodb_flush_method              = O_DIRECT
+max_connections                  = 50
+table_open_cache                 = 200
+thread_cache_size                = 4
+sort_buffer_size                 = 256K
+read_buffer_size                 = 256K
+read_rnd_buffer_size             = 512K
+join_buffer_size                 = 256K
+tmp_table_size                   = 16M
+max_heap_table_size              = 16M
+key_buffer_size                  = 8M
+performance_schema               = ON
+performance_schema_max_table_instances = 200
+slave_parallel_workers           = 2
+slave_parallel_type              = LOGICAL_CLOCK
+slave_preserve_commit_order      = ON
