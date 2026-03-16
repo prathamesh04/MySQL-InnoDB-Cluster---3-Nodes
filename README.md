@@ -251,6 +251,14 @@ Database Engineer
 
 ---
 
+## 📖 Additional Documentation
+
+| Document | Description |
+|---|---|
+| [AURORA_MIGRATION_GUIDE.md](AURORA_MIGRATION_GUIDE.md) | In-depth guide covering Aurora architecture, Aurora Global Cluster, Write Forwarding, and MySQL Shell backup/restore & Dumper — prepared for the DB migration client review |
+
+---
+
 ## 📜 License
 
 This project is open source and available under the [MIT License](LICENSE).
